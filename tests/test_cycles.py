@@ -8,7 +8,7 @@ import unittest
 from datetime import date,timedelta
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
-from cycles import Point, Cycle, normalize, date_value, cycles, completed_in, summarize, wilson, check_freq, recommend
+from cycles import Point, Cycle, normalize, date_value, cycles, completed_in, summarize, wilson, check_freq, recommend, pullback_analysis
 
 def pts(values):
     return [Point(date(2000,1,1)+timedelta(days=i),v) for i,v in enumerate(values)]
@@ -47,6 +47,30 @@ class TestCycle(unittest.TestCase):
         self.assertGreater(wilson(0,3,.95)[1],0)
         self.assertIsNone(summarize(r[:1],"bull",.95)["sd"])
         self.assertEqual(summarize([],"bull",.95)["count"],0)
+    def test_pullback_stats(self):
+        p=pts([130,90,80,100,150,120,90,75,95,130,104,80])
+        result=pullback_analysis(p,p[0].day,p[-1].day,[.05,.2],.95,{})
+        s=result["0.2"]["stats"]
+        self.assertEqual(s["count"],1)
+        self.assertAlmostEqual(s["mean"],50)
+        self.assertEqual(s["median"],50)
+        self.assertIsNone(s["sd"])
+        self.assertIsNone(s["mean_ci"])
+        self.assertAlmostEqual(result["0.2"]["cycles"][0]["return_pct"],-50)
+        self.assertEqual(result["0.2"]["current"]["kind"],"bear")
+        a=pts([100,80,60])
+        rows=[Cycle("bear",a[0],x,x.day,x.day+timedelta(days=1)) for x in a[1:]]
+        ss=summarize(rows,"bear",.95)
+        self.assertAlmostEqual(ss["mean"],30)
+        self.assertAlmostEqual(ss["median"],30)
+        self.assertAlmostEqual(ss["sd"],math.sqrt(200))
+        self.assertAlmostEqual(ss["mean_ci"][0],30-127.06204736,places=6)
+    def test_finer_corrections_not_pooled(self):
+        p=pts([100,90,100,120,108,120,140,125,140,155,145])
+        result=pullback_analysis(p,p[0].day,p[-1].day,[.05,.20],.95,{})
+        self.assertEqual(result["0.2"]["stats"]["count"],0)
+        self.assertEqual(result["0.05"]["stats"]["count"],2)
+        self.assertTrue(all(c["magnitude_pct"]>=5 for c in result["0.05"]["cycles"]))
     def test_duplicates_frequency(self):
         with self.assertRaises(ValueError):normalize([("2020-01-01",1),("2020-01-01",2)])
         p,m=normalize([("2020-01-01",1),("2020-01-01",1),("2020-01-02",0),("2020-01-03",3)])
@@ -62,6 +86,10 @@ class TestCycle(unittest.TestCase):
             subprocess.run([sys.executable,str(script),"analyze","--input",str(d/"data/prices.csv"),"--label","Synthetic","--out",str(d/"report")],check=True,capture_output=True)
             s=json.loads((d/"report/summary.json").read_text())
             self.assertEqual(s["models"]["0.2"]["stats"]["bull"]["count"],2)
-            for n in ("report.html","cycles.csv","overview.png","returns.png","distribution.png","tail-probabilities.png"):
+            self.assertEqual(s["pullbacks"]["0.2"]["stats"],s["models"]["0.2"]["stats"]["bear"])
+            self.assertEqual(len(s["pullbacks"]),6)
+            with (d/"report/pullback-statistics.csv").open(encoding="utf-8-sig") as f:
+                self.assertEqual(len(list(csv.DictReader(f))),6)
+            for n in ("report.html","cycles.csv","overview.png","returns.png","distribution.png","tail-probabilities.png","pullbacks.csv","pullback-statistics.csv","pullback-statistics.png"):
                 self.assertGreater((d/"report"/n).stat().st_size,100)
 if __name__=="__main__":unittest.main()

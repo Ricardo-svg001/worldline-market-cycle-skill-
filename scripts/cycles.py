@@ -20,6 +20,7 @@ from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
 DEFAULT_THRESHOLDS = (0.15, 0.20, 0.25, 0.30)
+DEFAULT_PULLBACK_THRESHOLDS = (0.05, 0.10, 0.15, 0.20, 0.25, 0.30)
 
 @dataclass(frozen=True)
 class Point:
@@ -304,6 +305,67 @@ def figures(points,records,stats,start,end,output,label,threshold):
         ax.set_ylim(0,100);ax.set_title(f"{kind.title()} upper tail (n={stats[kind]['count']})");ax.set_ylabel("%")
     save(fig,"tail-probabilities.png")
 
+def pullback_analysis(points, start, end, thresholds, confidence, models):
+    """Independent confirmed peak-to-trough samples for each resolution."""
+    output = {}
+    for d in thresholds:
+        key = str(d)
+        if key in models:
+            m = models[key]
+            rows = [r for r in m["cycles"] if r["kind"] == "bear"]
+            stats = m["stats"]["bear"]
+            current = m["current"]
+        else:
+            records, current = cycles(points, d)
+            done = completed_in(records, start, end)
+            rows = [r.record() for r in done if r.kind == "bear"]
+            stats = summarize(done, "bear", confidence)
+        output[key] = {"drawdown": d, "recovery": d/(1-d), "stats": stats,
+                       "cycles": rows, "current": current}
+    return output
+
+
+def write_pullbacks(out, pullbacks, primary):
+    import matplotlib.pyplot as plt
+    # Magnitudes are positive; signed returns remain in the detailed rows.
+    with (out/"pullback-statistics.csv").open("w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["threshold_pct","inverse_recovery_pct","count","mean_loss_pct","median_loss_pct",
+                    "sample_sd_pp","confidence_pct","mean_ci_low_pct","mean_ci_high_pct",
+                    "min_loss_pct","max_loss_pct","median_days","warning"])
+        for m in pullbacks.values():
+            s=m["stats"]; ci=s["mean_ci"] or [None,None]
+            w.writerow([m["drawdown"]*100,m["recovery"]*100,s["count"],s["mean"],s["median"],s["sd"],
+                        s["confidence"]*100,*ci,s["min"],s["max"],s["median_days"],s["warning"]])
+    fields = ["threshold_pct","kind","start_date","start_price","end_date","end_price",
+              "return_pct","magnitude_pct","calendar_days","start_confirm_date","end_confirm_date","left_censored"]
+    with (out/"pullbacks.csv").open("w",encoding="utf-8-sig",newline="") as f:
+        w=csv.DictWriter(f,fieldnames=fields); w.writeheader()
+        for m in pullbacks.values():
+            for r in m["cycles"]: w.writerow({"threshold_pct":m["drawdown"]*100,**r})
+    fig, (ax, bx)=plt.subplots(2,1,figsize=(10,8))
+    for i,m in enumerate(pullbacks.values()):
+        s=m["stats"]
+        if s["count"]:
+            ax.scatter(i-.10,s["mean"],color="#c2410c",label="Mean" if i==0 else None)
+            ax.scatter(i+.10,s["median"],marker="D",color="#334155",label="Median" if i==0 else None)
+            if s["mean_ci"] is not None:
+                lo,hi=s["mean_ci"]
+                ax.errorbar(i-.10,s["mean"],yerr=[[s["mean"]-lo],[hi-s["mean"]]],fmt="none",
+                            color="#c2410c",capsize=4)
+            if s["sd"] is not None: bx.bar(i,s["sd"],color="#c2410c",alpha=.8)
+        else: ax.text(i,0,"N/A",ha="center",fontsize=8)
+    labels=[f"{m['drawdown']:.0%}"+(" (primary)" if m["drawdown"]==primary else "")+
+            f"\nn={m['stats']['count']}" for m in pullbacks.values()]
+    from matplotlib.lines import Line2D
+    ax.legend(handles=[Line2D([],[],marker="o",linestyle="none",color="#c2410c",label="Mean + mean CI"),
+                       Line2D([],[],marker="D",linestyle="none",color="#334155",label="Median")])
+    for a in (ax,bx): a.set_xticks(range(len(labels)),labels); a.grid(axis="y",alpha=.2)
+    ax.set_title("Confirmed peak-to-trough pullbacks | separate thresholds"); ax.set_ylabel("Loss magnitude (%)")
+    bx.set_ylabel("Sample SD (percentage points)"); bx.set_title("Variation of pullback magnitudes (missing SD = unavailable)")
+    fig.tight_layout();fig.savefig(out/"pullback-statistics.png",bbox_inches="tight");plt.close(fig)
+
+
 def make_report(out,summary,records):
     h=html.escape; label=h(summary["label"])
     def num(v):return "N/A" if v is None else f"{v:.2f}"
@@ -317,9 +379,15 @@ def make_report(out,summary,records):
         sections.append(f"<h2>{kind.title()} magnitudes</h2><p>n={s['count']} · mean {num(s['mean'])}% · median {num(s['median'])}% · sample SD {num(s['sd'])} pp · range {num(s['min'])}% to {num(s['max'])}% · median duration {num(s['median_days'])} days</p><p>{conf:g}% Student-t mean CI: {interval(s['mean_ci'])}% · descriptive 2.5–97.5 percentile: {interval(s['empirical_95pct_range'])}% · {h(s['warning'])}</p><table><thead><tr><th>k</th><th>Lower %</th><th>Upper %</th><th>Empirical upper</th><th>Wilson interval %</th><th>Inside ±kSD</th><th>Normal upper</th></tr></thead><tbody>{rows}</tbody></table>")
     history="".join(f"<tr><td>{r['kind']}</td><td>{r['start_date']}</td><td>{r['start_price']:,.4f}</td><td>{r['end_date']}</td><td>{r['end_price']:,.4f}</td><td>{r['return_pct']:+.2f}%</td><td>{r['calendar_days']}</td><td>{r['start_confirm_date']}</td><td>{r['end_confirm_date']}</td></tr>" for r in records)
     sensitivity="".join(f"<tr><td>{float(q):.0%}</td><td>{float(q)/(1-float(q)):.2%}</td><td>{m['stats']['bull']['count']}</td><td>{num(m['stats']['bull']['mean'])}</td><td>{num(m['stats']['bull']['sd'])}</td><td>{m['stats']['bear']['count']}</td><td>{num(m['stats']['bear']['mean'])}</td><td>{num(m['stats']['bear']['sd'])}</td></tr>" for q,m in summary["models"].items())
+    pullback_rows=""
+    for m in summary["pullbacks"].values():
+        s=m["stats"]
+        pullback_rows+=f"<tr><td>{m['drawdown']:.0%}</td><td>{m['recovery']:.2%}</td><td>{s['count']}</td><td>{num(s['mean'])}</td><td>{num(s['median'])}</td><td>{num(s['sd'])}</td><td>{interval(s['mean_ci'])}</td><td>{h(s['warning'])}</td></tr>"
+    pullback_open=h(json.dumps({k:m["current"] for k,m in summary["pullbacks"].items()},ensure_ascii=False,indent=2))
+    pullback_table=f"""<h2>Pullback / peak-to-trough loss statistics</h2><p>Loss magnitude = 100 × (1 − trough / peak), a positive percentage; signed return is negative. Each threshold is a separate retrospective sample, not pooled. Only completed, uncensored swings are included; this is not all daily drawdowns or a prediction interval.</p><table><thead><tr><th>Drawdown threshold</th><th>Inverse recovery</th><th>n</th><th>Mean loss %</th><th>Median loss %</th><th>Sample SD pp</th><th>{summary['confidence']:.0%} mean CI %</th><th>Sample warning</th></tr></thead><tbody>{pullback_rows}</tbody></table><details><summary>Open swings by pullback threshold (excluded)</summary><pre>{pullback_open}</pre></details>"""
     current=h(json.dumps(primary["current"],ensure_ascii=False,indent=2))
     meta=h(json.dumps(summary["coverage"],ensure_ascii=False,indent=2))
-    report=f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{label} market-cycle report</title><style>body{{font:16px system-ui;background:#f8fafc;color:#172033;max-width:1160px;margin:auto;padding:22px}}h1{{color:#0d5c53}}h2{{margin-top:35px}}table{{border-collapse:collapse;width:100%;display:block;overflow:auto;background:white}}th,td{{padding:8px 12px;text-align:right;white-space:nowrap;border-bottom:1px solid #e2e8f0}}th{{background:#e2e8f0}}img{{max-width:100%;height:auto}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}.warning{{background:#fff1df;padding:15px;border-left:4px solid #c2410c}}</style><h1>{label} | Historical market cycles</h1><p>{summary['start']} to {summary['end']} · drawdown {summary['primary']:.0%} · inverse recovery {summary['primary']/(1-summary['primary']):.2%}</p><p class="warning">Ex-post strength, not executable returns. Price basis and source must be verified. Mean CI assumes representative independent observations; small/dependent/skewed cycle samples make inference fragile. Wilson intervals describe counts at fitted thresholds, not guaranteed future odds. A zero observed frequency is not zero risk.</p>{''.join(sections)}{img('overview.png')}{img('returns.png')}{img('distribution.png')}{img('tail-probabilities.png')}<h2>Completed cycle detail</h2><table><thead><tr><th>Kind</th><th>Start date</th><th>Start close</th><th>End date</th><th>End close</th><th>Return</th><th>Days</th><th>Start confirmed</th><th>End confirmed</th></tr></thead><tbody>{history}</tbody></table><h2>Threshold sensitivity</h2><table><thead><tr><th>Drawdown</th><th>Recovery</th><th>Bull n</th><th>Bull mean %</th><th>Bull SD pp</th><th>Bear n</th><th>Bear mean %</th><th>Bear SD pp</th></tr></thead><tbody>{sensitivity}</tbody></table><h2>Open cycle (excluded)</h2><pre>{current}</pre><h2>Coverage / source metadata</h2><pre>{meta}</pre></html>"""
+    report=f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{label} market-cycle report</title><style>body{{font:16px system-ui;background:#f8fafc;color:#172033;max-width:1160px;margin:auto;padding:22px}}h1{{color:#0d5c53}}h2{{margin-top:35px}}table{{border-collapse:collapse;width:100%;display:block;overflow:auto;background:white}}th,td{{padding:8px 12px;text-align:right;white-space:nowrap;border-bottom:1px solid #e2e8f0}}th{{background:#e2e8f0}}img{{max-width:100%;height:auto}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}.warning{{background:#fff1df;padding:15px;border-left:4px solid #c2410c}}</style><h1>{label} | Historical market cycles</h1><p>{summary['start']} to {summary['end']} · drawdown {summary['primary']:.0%} · inverse recovery {summary['primary']/(1-summary['primary']):.2%}</p><p class="warning">Ex-post strength, not executable returns. Price basis and source must be verified. Mean CI assumes representative independent observations; small/dependent/skewed cycle samples make inference fragile. Wilson intervals describe counts at fitted thresholds, not guaranteed future odds. A zero observed frequency is not zero risk.</p>{''.join(sections)}{pullback_table}{img('pullback-statistics.png')}{img('overview.png')}{img('returns.png')}{img('distribution.png')}{img('tail-probabilities.png')}<h2>Completed cycle detail</h2><table><thead><tr><th>Kind</th><th>Start date</th><th>Start close</th><th>End date</th><th>End close</th><th>Return</th><th>Days</th><th>Start confirmed</th><th>End confirmed</th></tr></thead><tbody>{history}</tbody></table><h2>Threshold sensitivity</h2><table><thead><tr><th>Drawdown</th><th>Recovery</th><th>Bull n</th><th>Bull mean %</th><th>Bull SD pp</th><th>Bear n</th><th>Bear mean %</th><th>Bear SD pp</th></tr></thead><tbody>{sensitivity}</tbody></table><h2>Open cycle (excluded)</h2><pre>{current}</pre><h2>Coverage / source metadata</h2><pre>{meta}</pre></html>"""
     (out/"report.html").write_text(report,encoding="utf-8")
 
 def analyze(args):
@@ -350,12 +418,17 @@ def analyze(args):
     cols=["kind","start_date","start_price","end_date","end_price","return_pct","magnitude_pct","calendar_days","start_confirm_date","end_confirm_date","left_censored"]
     with (out/"cycles.csv").open("w",encoding="utf-8-sig",newline="") as f:
         w=csv.DictWriter(f,fieldnames=cols);w.writeheader();w.writerows(x.record() for x in main)
+    pullback_thresholds=sorted(set(float(x) for x in args.pullback_thresholds.split(",") if x.strip())|{args.primary})
+    if any(not 0<x<1 for x in pullback_thresholds):raise ValueError("Pullback thresholds must be fractions within (0,1)")
+    summary["pullbacks"]=pullback_analysis(p0,start,end,pullback_thresholds,args.confidence,summary["models"])
     json_write(out/"summary.json",summary)
     figures(p0,main,summary["models"][str(args.primary)]["stats"],start,end,out,args.label,args.primary)
+    write_pullbacks(out,summary["pullbacks"],args.primary)
     make_report(out,summary,[r.record() for r in main])
     print(json.dumps({"available_first":points[0].day.isoformat(),"available_last":points[-1].day.isoformat(),
           "used_start":start.isoformat(),"used_end":end.isoformat(),"stats":summary["models"][str(args.primary)]["stats"],
-          "artifacts":[str(out/x) for x in ("report.html","summary.json","cycles.csv","overview.png","returns.png","distribution.png","tail-probabilities.png")]},ensure_ascii=False,allow_nan=False,indent=2))
+          "pullback_stats":{k:v["stats"] for k,v in summary["pullbacks"].items()},
+          "artifacts":[str(out/x) for x in ("report.html","summary.json","cycles.csv","overview.png","returns.png","distribution.png","tail-probabilities.png","pullbacks.csv","pullback-statistics.csv","pullback-statistics.png")]},ensure_ascii=False,allow_nan=False,indent=2))
 
 
 def compare(args):
@@ -409,6 +482,7 @@ def main():
     a=sub.add_parser("analyze",help="Analyze normalized daily close and render reproducible charts")
     a.add_argument("--input",required=True);a.add_argument("--label",required=True);a.add_argument("--date-column",default="Date");a.add_argument("--price-column",default="Close")
     a.add_argument("--start");a.add_argument("--end");a.add_argument("--primary",type=float,default=.20)
+    a.add_argument("--pullback-thresholds",default=",".join(str(x) for x in DEFAULT_PULLBACK_THRESHOLDS),help="Independent completed peak-to-trough reversal thresholds (fractions); primary always included")
     a.add_argument("--thresholds",default="0.15,0.20,0.25,0.30");a.add_argument("--confidence",type=float,default=.95);a.add_argument("--out",required=True);a.set_defaults(func=analyze)
     c=sub.add_parser("compare",help="Recommend common historical period from two or more discovered data folders")
     c.add_argument("--inputs",nargs="+",required=True);c.add_argument("--primary",type=float,default=.20);c.add_argument("--out",required=True);c.set_defaults(func=compare)
